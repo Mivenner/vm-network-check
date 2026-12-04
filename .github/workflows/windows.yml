@@ -65,6 +65,8 @@ jobs:
           $csv = Get-ChildItem "$o\monitor_*.csv" | Select-Object -First 1
           $rows = @(Import-Csv $csv.FullName -Delimiter ';')
           Write-Host "$($rows.Count) campioni"; if ($rows.Count -lt 2) { exit 1 }
+          $j = Get-ChildItem "$o\*.json" | Select-Object -First 1 | Get-Content -Raw | ConvertFrom-Json
+          if ($j.ok -lt 5 -or $j.risultati.Count -lt 20) { Write-Host "riepilogo errato: ok=$($j.ok) risultati=$($j.risultati.Count)"; exit 1 }
           exit 0
       - name: Piani, applicazione e ripristino
         run: |

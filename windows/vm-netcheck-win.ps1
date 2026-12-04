@@ -74,7 +74,7 @@ $Stamp = $Start.ToString('yyyyMMdd-HHmmss')
 $Utf8 = New-Object System.Text.UTF8Encoding $false
 
 # ---------------------------------------------------------------- risultati ---------------------------------------
-$script:R = New-Object System.Collections.Generic.List[object]
+$script:Results = New-Object System.Collections.Generic.List[object]
 $script:LastCat = ''
 $script:Extra = New-Object System.Collections.Generic.List[string]
 $script:Dati = [ordered]@{}
@@ -85,7 +85,7 @@ function Say([string]$Text, [string]$Color = 'Gray') { if (-not $Quiet) { Write-
 # Add-R CATEGORIA TITOLO STATO MESSAGGIO [DETTAGLI] [AZIONE]   STATO = OK|WARN|CRIT|INFO|NA
 function Add-R {
     param([string]$Cat, [string]$Tit, [string]$St, [string]$Msg, [string]$Det = '', [string]$Act = '')
-    $script:R.Add([pscustomobject][ordered]@{ categoria = $Cat; titolo = $Tit; stato = $St; messaggio = $Msg; dettagli = $Det; azione = $Act })
+    $script:Results.Add([pscustomobject][ordered]@{ categoria = $Cat; titolo = $Tit; stato = $St; messaggio = $Msg; dettagli = $Det; azione = $Act })
     if ($Quiet) { return }
     if ($Cat -ne $script:LastCat) { Write-Host ''; Write-Host "== $Cat ==" -ForegroundColor White; $script:LastCat = $Cat }
     switch ($St) {
@@ -1136,9 +1136,9 @@ if ($Ripara -or $OttimizzaServizi) {
 
 # ================================================================== REPORT ========================================
 $Dur = [int]((Get-Date) - $Start).TotalSeconds
-$nC = @($script:R | Where-Object { $_.stato -eq 'CRIT' }).Count
-$nW = @($script:R | Where-Object { $_.stato -eq 'WARN' }).Count
-$nO = @($script:R | Where-Object { $_.stato -eq 'OK' }).Count
+$nC = @($script:Results | Where-Object { $_.stato -eq 'CRIT' }).Count
+$nW = @($script:Results | Where-Object { $_.stato -eq 'WARN' }).Count
+$nO = @($script:Results | Where-Object { $_.stato -eq 'OK' }).Count
 $Sem = 'VERDE'; $Code = 0
 if ($nW) { $Sem = 'GIALLO'; $Code = 1 }
 if ($nC) { $Sem = 'ROSSO'; $Code = 2 }
@@ -1147,7 +1147,7 @@ $SemTxt = switch ($Sem) { 'VERDE' { 'Percorso di rete pulito, nessun problema ri
 $report = [ordered]@{
     strumento = $TOOL; versione = $VERSION; computer = $HostName; sistema = $OsName; inizio = $Start.ToString('yyyy-MM-dd HH:mm:ss'); durata_secondi = $Dur
     cliente = $Cliente; tecnico = $Tecnico; amministratore = $IsAdmin; semaforo = $Sem; critici = $nC; avvisi = $nW; ok = $nO
-    dati = $script:Dati; risultati = $script:R
+    dati = $script:Dati; risultati = $script:Results
 }
 $jsonTxt = $report | ConvertTo-Json -Depth 8
 if ($Json) { Write-Output $jsonTxt; exit $Code }
@@ -1178,11 +1178,11 @@ td.mono{font-family:Consolas,Menlo,monospace;font-size:12px}tr.new td{background
 <div class="wrap"><div class="sem"><div class="dot"></div><div><div style="font-size:18px;font-weight:700">Stato generale: $Sem</div><div class="m">$(HtmlEnc $SemTxt)</div></div>
 <div class="kpi"><div><b style="color:#e74c3c">$nC</b>critici</div><div><b style="color:#d4ac0d">$nW</b>avvisi</div><div><b style="color:#27ae60">$nO</b>ok</div></div></div>
 "@)
-    $cats = @($script:R | ForEach-Object { $_.categoria } | Select-Object -Unique)
+    $cats = @($script:Results | ForEach-Object { $_.categoria } | Select-Object -Unique)
     foreach ($c in $cats) {
         [void]$sb.Append("<h2>$(HtmlEnc $c)</h2>`n")
         foreach ($st in 'CRIT', 'WARN', 'OK', 'INFO', 'NA') {
-            foreach ($r in ($script:R | Where-Object { $_.categoria -eq $c -and $_.stato -eq $st })) {
+            foreach ($r in ($script:Results | Where-Object { $_.categoria -eq $c -and $_.stato -eq $st })) {
                 $col, $lab = switch ($st) { 'OK' { '#2ecc71', 'OK' } 'WARN' { '#f1c40f', 'Attenzione' } 'CRIT' { '#e74c3c', 'Critico' } 'INFO' { '#38d6ff', 'Info' } default { '#8fa3c7', 'N/D' } }
                 [void]$sb.Append("<div class='row'><div><span class='badge' style='background:$col'>$lab</span></div><div><div class='t'>$(HtmlEnc $r.titolo)</div><div class='m'>$(HtmlEnc $r.messaggio)</div>")
                 if ($r.dettagli) { [void]$sb.Append("<div class='d'>$(HtmlEnc $r.dettagli)</div>") }
