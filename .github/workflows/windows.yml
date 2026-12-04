@@ -1,0 +1,96 @@
+name: Test Windows
+
+on:
+  push:
+    paths: [ 'windows/**', '.github/workflows/windows.yml' ]
+  workflow_dispatch:
+
+jobs:
+  analisi:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sintassi, solo ASCII, PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $f = 'windows/vm-netcheck-win.ps1'
+          $err = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$err)
+          if ($err) { $err | ForEach-Object { Write-Host "$($_.Extent.StartLineNumber): $($_.Message)" }; exit 1 }
+          if ((Get-Content $f -Raw) -match '[^\x00-\x7F]') { Write-Host 'caratteri non ASCII: PowerShell 5.1 li legge male senza BOM'; exit 1 }
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $r = Invoke-ScriptAnalyzer -Path $f -Severity Error
+          $r | Format-Table -AutoSize
+          if ($r) { exit 1 }
+
+  esecuzione:
+    needs: analisi
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ windows-2022, windows-2025 ]
+        shell: [ powershell, pwsh ]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Controllo completo
+        run: |
+          $o = Join-Path $env:RUNNER_TEMP 'nc'
+          & .\windows\vm-netcheck-win.ps1 -Siti www.github.com,www.microsoft.com -Out $o -Cliente CI
+          $code = $LASTEXITCODE; Write-Host "codice di uscita $code"
+          if ($code -gt 2) { exit 1 }
+          if (-not (Test-Path "$o\index.html")) { Write-Host 'manca index.html'; exit 1 }
+          $j = Get-ChildItem "$o\*.json" | Select-Object -First 1 | Get-Content -Raw | ConvertFrom-Json
+          if ($j.risultati.Count -lt 20) { Write-Host "troppo pochi risultati: $($j.risultati.Count)"; exit 1 }
+          $na = @($j.risultati | Where-Object { $_.titolo -eq 'Controllo non completato' })
+          if ($na.Count) { $na | Format-List; exit 1 }
+          Write-Host "$($j.risultati.Count) risultati, semaforo $($j.semaforo)"
+          exit 0
+      - name: Solo JSON e argomenti come da cmd
+        run: |
+          $t = & .\windows\vm-netcheck-win.ps1 -Json -NoTraccia -NoIpPubblico -Siti 'www.github.com,www.bing.com' | Out-String
+          if ($LASTEXITCODE -gt 2) { exit 1 }
+          $j = $t | ConvertFrom-Json
+          if (@($j.dati.siti).Count -ne 2) { Write-Host 'attesi 2 siti'; exit 1 }
+          & .\windows\vm-netcheck-win.ps1 -Versione
+          & .\windows\vm-netcheck-win.ps1 -Applica 2>$null; if ($LASTEXITCODE -ne 3) { Write-Host 'atteso codice 3'; exit 1 }
+          exit 0
+      - name: Monitoraggio breve
+        run: |
+          $o = Join-Path $env:RUNNER_TEMP 'mon'
+          & .\windows\vm-netcheck-win.ps1 -Monitora 1 -Intervallo 15 -NoTraccia -NoIpPubblico -Siti www.github.com -Out $o
+          if ($LASTEXITCODE -gt 2) { exit 1 }
+          $csv = Get-ChildItem "$o\monitor_*.csv" | Select-Object -First 1
+          $rows = @(Import-Csv $csv.FullName -Delimiter ';')
+          Write-Host "$($rows.Count) campioni"; if ($rows.Count -lt 2) { exit 1 }
+          exit 0
+      - name: Piani, applicazione e ripristino
+        run: |
+          $o = Join-Path $env:RUNNER_TEMP 'fix'
+          & .\windows\vm-netcheck-win.ps1 -Ripara -OttimizzaServizi -NoTraccia -NoIpPubblico -Siti www.github.com -Out $o
+          if ($LASTEXITCODE -gt 2) { exit 1 }
+          $before = @{}; Get-CimInstance Win32_Service | ForEach-Object { $before[$_.Name] = $_.StartMode }
+          & .\windows\vm-netcheck-win.ps1 -OttimizzaServizi -Applica -NoTraccia -NoIpPubblico -Siti www.github.com -Out $o
+          if ($LASTEXITCODE -gt 2) { exit 1 }
+          $bk = Get-ChildItem "$o\backup_servizi_*.json" | Select-Object -First 1
+          if ($bk) {
+            Get-Content $bk.FullName -Raw
+            & .\windows\vm-netcheck-win.ps1 -Ripristina $bk.FullName
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            foreach ($s in (Get-Content $bk.FullName -Raw | ConvertFrom-Json).servizi) {
+              $now = (Get-CimInstance Win32_Service -Filter "Name='$($s.nome)'").StartMode
+              Write-Host "$($s.nome): prima $($before[$s.nome]), ora $now"
+              if ($now -ne $before[$s.nome]) { Write-Host 'ripristino non riuscito'; exit 1 }
+            }
+          } else { Write-Host 'nessun servizio da ottimizzare su questo runner' }
+          & .\windows\vm-netcheck-win.ps1 -Ripara -Applica -NoTraccia -NoIpPubblico -Siti www.github.com -Out $o
+          if ($LASTEXITCODE -gt 2) { exit 1 }
+          if (-not (Get-ChildItem "$o\backup_*" -Directory)) { Write-Host 'manca la cartella di backup'; exit 1 }
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-${{ matrix.os }}-${{ matrix.shell }}
+          path: ${{ runner.temp }}/nc
