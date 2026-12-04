@@ -1,7 +1,7 @@
 # VM ClearCheck - documento di progetto
 
 Data: 2026-12-04. Autore: Mike Venneri (vm technology), con Claude.
-Stato: in attesa di approvazione.
+Stato: in attesa di approvazione (decisioni di Mike su licenza e firma incluse, sezione 10).
 
 ## 1. Perché
 
@@ -27,8 +27,8 @@ Un'unica app, due modalità.
 - Mostra il punteggio prima/dopo e salva un report semplice.
 
 **Modalità Tecnico**
-- Si sblocca con un PIN, oppure automaticamente se l'app parte da una chiavetta che contiene il file di licenza
-  tecnico (`tecnico.key`) accanto all'eseguibile.
+- Si sblocca con una licenza firmata personale del tecnico (vedi sezione 10), letta dalla chiavetta o importata
+  una volta nell'app.
 - Vede tutti i moduli e tutti i dettagli, può applicare anche azioni "avanzate", inserisce cliente e tecnico,
   genera il report vm technology, consulta lo storico del PC.
 
@@ -198,3 +198,21 @@ dato mostrato: accanto ci sono sempre i numeri.
   RAM/processi in 30 s, controllo rete veloce senza traceroute) per il punteggio. La diagnosi rete completa
   e il monitoraggio partono solo se il cliente sceglie il sintomo "internet" o in modalita' Tecnico.
   RAM e processi "dopo" si confrontano dopo il riavvio.
+
+## 10. Decisioni di Mike
+
+- **Sblocco Tecnico: licenza firmata per tecnico.**
+  - File `tecnico.lic` (JSON: nome tecnico, id, data di emissione, scadenza, eventuali permessi) firmato con
+    chiave privata Ed25519 di vm technology. L'app contiene solo la chiave pubblica e verifica la firma offline.
+  - La chiave privata non sta mai nel repository (che resta pubblico): la conserva Mike, fuori da GitHub.
+  - Serve un piccolo strumento per Mike: `nuova-licenza` (riga di comando) che genera la coppia di chiavi una volta
+    e poi emette le licenze. Durata consigliata: 12 mesi; licenza scaduta = modalita' Cliente.
+  - L'app cerca la licenza accanto all'eseguibile (chiavetta) o in `%ProgramData%\VM ClearCheck\licenze\`
+    se il tecnico l'ha importata. Il nome del tecnico compare nei report.
+- **Firma del codice: piu' avanti.**
+  - La prima versione esce non firmata ed e' destinata ai soli tecnici (avviso di SmartScreen accettato).
+  - Gli script del motore si lanciano con `-ExecutionPolicy Bypass` dall'app.
+  - La CI va preparata in modo che aggiungere la firma (Azure Artifact Signing o certificato) sia un passaggio
+    in piu', senza riorganizzare la pipeline. Distribuzione ai clienti solo dopo la firma.
+  - Le chiavi dell'updater di Tauri (separate dalla firma del codice) servono comunque da subito: chiave privata
+    come segreto di GitHub Actions, mai nel repository.
