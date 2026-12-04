@@ -114,7 +114,7 @@ function Get-RegValue([string]$Path, [string]$Name) {
     try { (Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop).$Name } catch { $null }
 }
 
-function H([string]$s) { [System.Net.WebUtility]::HtmlEncode([string]$s) }
+function HtmlEnc([string]$s) { [System.Net.WebUtility]::HtmlEncode([string]$s) }
 
 function Test-PrivateIP([string]$Ip) {
     $a = $null
@@ -280,8 +280,15 @@ function Get-WinHttpProxy {
     return ''
 }
 function Get-DefaultRoutes {
-    @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-        Where-Object { $_.NextHop -ne '0.0.0.0' } | Sort-Object RouteMetric)
+    $r = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -and $_.NextHop -ne '0.0.0.0' })
+    if (-not $r.Count) { $r = @(Get-NetRoute -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -eq '0.0.0.0/0' -and $_.NextHop -ne '0.0.0.0' }) }
+    if (-not $r.Count) {
+        $r = @(Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=True' -ErrorAction SilentlyContinue | Where-Object { $_.DefaultIPGateway } | ForEach-Object {
+                $ix = $_.InterfaceIndex; $al = (Get-NetAdapter -InterfaceIndex $ix -ErrorAction SilentlyContinue).Name
+                foreach ($g in $_.DefaultIPGateway) { if ($g -match '^\d+\.') { [pscustomobject]@{ NextHop = $g; InterfaceAlias = $al; InterfaceIndex = $ix; RouteMetric = 0 } } } })
+    }
+    $r = @($r | Sort-Object NextHop, InterfaceIndex -Unique | Sort-Object RouteMetric)
+    $r
 }
 
 # ================================================================== RIPRISTINO SERVIZI =============================
@@ -340,7 +347,7 @@ Invoke-Section 'Sistema' {
 }
 
 # ================================================================== ADATTATORI ====================================
-$VpnRx = 'TAP-|TUN|WireGuard|Wintun|Fortinet|FortiClient|AnyConnect|Cisco|Juniper|Pulse|Ivanti|GlobalProtect|PANGP|OpenVPN|NordLynx|Nord|ProtonVPN|ExpressVPN|Surfshark|Hamachi|ZeroTier|Tailscale|SonicWall|NetExtender|Check Point|Zscaler|WARP|Cloudflare|Hotspot Shield|Windscribe|PPP|WAN Miniport|SSTP|L2TP|IKEv2|Hyper-V|VirtualBox|VMware|Npcap|Loopback'
+$VpnRx = 'TAP-|TUN|WireGuard|Wintun|Fortinet|FortiClient|AnyConnect|Cisco|Juniper|Pulse|Ivanti|GlobalProtect|PANGP|OpenVPN|NordLynx|Nord|ProtonVPN|ExpressVPN|Surfshark|Hamachi|ZeroTier|Tailscale|SonicWall|NetExtender|Check Point|Zscaler|WARP|Cloudflare|Hotspot Shield|Windscribe|PPP|WAN Miniport|SSTP|L2TP|IKEv2|Hyper-V Virtual Ethernet|VirtualBox|VMware|Npcap|Loopback'
 Invoke-Section 'Adattatori e gateway' {
     $cat = 'Adattatori e gateway'
     $cfg = @(Get-NetIPConfiguration -ErrorAction SilentlyContinue | Where-Object { $_.NetAdapter.Status -eq 'Up' })
@@ -360,7 +367,7 @@ Invoke-Section 'Adattatori e gateway' {
         Add-R $cat $c.InterfaceAlias $st $msg $det $act
         if ($c.IPv4DefaultGateway) { foreach ($g in $c.IPv4DefaultGateway) { $script:Gateways += [pscustomobject]@{ ip = $g.NextHop; ifindex = $c.InterfaceIndex; alias = $c.InterfaceAlias; vpn = $isVpn } } }
     }
-    $routes = Get-DefaultRoutes
+    $routes = @(Get-DefaultRoutes)
     if ($routes.Count -gt 1) {
         $d = ($routes | ForEach-Object { "$($_.NextHop) via $($_.InterfaceAlias) (metrica $($_.RouteMetric))" }) -join "`n"
         Add-R $cat 'Uscite verso Internet' 'WARN' "$($routes.Count) gateway predefiniti contemporaneamente: il traffico puo' alternarsi tra le connessioni" $d 'Lasciare una sola connessione attiva (es. scollegare il Wi-Fi quando c''e'' il cavo) o sistemare le metriche'
@@ -668,10 +675,10 @@ Invoke-Section 'Servizi e filtri di rete' {
     if ($netl.Count) { Add-R $cat 'Servizi che toccano la rete' 'INFO' 'servizi di terzi legati a proxy, VPN o filtri del traffico: candidati principali se la rete peggiora dopo l''avvio' ($netl -join "`n") 'Provare a fermarli uno alla volta (services.msc) e ripetere il test con -Monitora' }
     Add-R $cat 'Servizi di terzi in esecuzione' 'INFO' "$($third.Count) servizi non Microsoft" ($third -join "`n")
 
-    $drv = @(Get-CimInstance Win32_SystemDriver -Filter "State='Running'" -ErrorAction SilentlyContinue | Where-Object { "$($_.Name) $($_.DisplayName)" -match '(?i)netfilter|nfwfp|windivert|ndisrd|wfp_?filter|webfilter|adguard|pctcp|xdrv|redirector' })
+    $drv = @(Get-CimInstance Win32_SystemDriver -Filter "State='Running'" -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '(?i)^(netfilter\d*|nfwfp|windivert\d*|ndisrd|adgnetworkwfpdrv|adgnetworktdidrv)$' -or $_.DisplayName -match '(?i)NetFilter|WinDivert' })
     if ($drv.Count) { Add-R $cat 'Driver di intercettazione' 'WARN' 'driver che possono deviare o filtrare il traffico' (($drv | ForEach-Object { "$($_.Name) - $($_.DisplayName) - $($_.PathName)" }) -join "`n") 'NetFilter SDK e WinDivert sono usati da alcuni programmi legittimi ma anche da adware: verificare a quale programma appartengono' }
     try {
-        $bind = @(Get-NetAdapterBinding -ErrorAction Stop | Where-Object { $_.Enabled -and $_.ComponentID -notmatch '^(ms_|vms_pp)' })
+        $bind = @(Get-NetAdapterBinding -ErrorAction Stop | Where-Object { $_.Enabled -and $_.ComponentID -notmatch '^(ms_|vms_pp|netvsc_)' -and $_.DisplayName -notmatch '^Microsoft' })
         if ($bind.Count) { Add-R $cat 'Componenti aggiunti alle schede' 'INFO' 'filtri di terzi collegati alle schede di rete' (($bind | ForEach-Object { "$($_.Name): $($_.DisplayName) ($($_.ComponentID))" } | Select-Object -Unique) -join "`n") 'Se uno non e'' riconosciuto, disattivarlo nelle Proprieta'' della scheda e riprovare' }
         else { Add-R $cat 'Componenti aggiunti alle schede' 'OK' 'solo componenti Microsoft' }
     } catch { Write-Verbose 'binding non leggibili' }
@@ -855,11 +862,11 @@ if (-not $NoTraccia) {
             $msg = if ($issues.Count) { $issues -join '; ' } else { "$($h.Count) salti, percorso pulito" }
             Add-R $cat "Percorso verso $t" $st $msg $tab 'La perdita solo sui salti intermedi e'' normale (i router danno poca priorita'' al ping): conta quella sulla destinazione'
             $sb = New-Object System.Text.StringBuilder
-            [void]$sb.Append("<h2>Percorso verso $(H $t) ($(H $tr.ip))</h2><div class='tblwrap'><table><tr><th>#</th><th>Indirizzo</th><th>Nome</th><th>Media</th><th>Persi</th></tr>")
+            [void]$sb.Append("<h2>Percorso verso $(HtmlEnc $t) ($(HtmlEnc $tr.ip))</h2><div class='tblwrap'><table><tr><th>#</th><th>Indirizzo</th><th>Nome</th><th>Media</th><th>Persi</th></tr>")
             foreach ($x in $h) {
                 $cls = ''; if ($x.privato -and $x.salto -gt 1) { $cls = " class='chg'" }
                 $m = if ($x.media -lt 0) { '*' } else { "$($x.media) ms" }; $pp = if ($x.perdita -lt 0) { '-' } else { "$($x.perdita)%" }
-                [void]$sb.Append("<tr$cls><td>$($x.salto)</td><td class='mono'>$(H $x.ip)</td><td class='mono'>$(H $x.nome)</td><td>$m</td><td>$pp</td></tr>")
+                [void]$sb.Append("<tr$cls><td>$($x.salto)</td><td class='mono'>$(HtmlEnc $x.ip)</td><td class='mono'>$(HtmlEnc $x.nome)</td><td>$m</td><td>$pp</td></tr>")
             }
             [void]$sb.Append('</table></div>')
             $script:Extra.Add($sb.ToString())
@@ -997,7 +1004,7 @@ if ($Monitora -gt 0) {
     if ($rows.Count -ge 4 -and $cn1 -gt (2 * [math]::Max(200, $cn0))) { Add-R $cat 'Crescita connessioni' 'WARN' "le connessioni TCP sono passate da $cn0 a $cn1" '' 'Un programma accumula connessioni: vedere Connessioni e porte' }
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append("<h2>Andamento nel tempo</h2><div class='tblwrap'><table><tr><th>Ora</th><th>Min. da avvio</th><th>Gateway</th><th>Internet</th><th>DNS</th><th>TCP</th><th>TLS</th><th>HTTP</th><th>Conn.</th><th>Esito</th><th>Cambiamenti</th></tr>")
-    foreach ($r in $rows) { $cls = ''; if ($r.esito -ne 'ok') { $cls = " class='chg'" }; [void]$sb.Append("<tr$cls><td>$($r.ora)</td><td>$($r.minuti_da_avvio)</td><td>$($r.gateway_ms)</td><td>$($r.internet_ms)</td><td>$($r.dns_ms)</td><td>$($r.tcp_ms)</td><td>$($r.tls_ms)</td><td>$($r.http_ms)</td><td>$($r.connessioni)</td><td>$(H $r.esito)</td><td class='mono'>$(H $r.cambiamenti)</td></tr>") }
+    foreach ($r in $rows) { $cls = ''; if ($r.esito -ne 'ok') { $cls = " class='chg'" }; [void]$sb.Append("<tr$cls><td>$($r.ora)</td><td>$($r.minuti_da_avvio)</td><td>$($r.gateway_ms)</td><td>$($r.internet_ms)</td><td>$($r.dns_ms)</td><td>$($r.tcp_ms)</td><td>$($r.tls_ms)</td><td>$($r.http_ms)</td><td>$($r.connessioni)</td><td>$(HtmlEnc $r.esito)</td><td class='mono'>$(HtmlEnc $r.cambiamenti)</td></tr>") }
     [void]$sb.Append('</table></div>')
     $script:Extra.Add($sb.ToString())
 }
@@ -1136,10 +1143,10 @@ if ($Json) { Write-Output $jsonTxt; exit $Code }
 function New-Html {
     $semcol = switch ($Sem) { 'VERDE' { '#2ecc71' } 'GIALLO' { '#f1c40f' } default { '#e74c3c' } }
     $sb = New-Object System.Text.StringBuilder
-    $sub = "$(H $HostName) - $(H $OsName) - $($Start.ToString('yyyy-MM-dd HH:mm:ss')) - durata $Dur s"
-    if ($Cliente) { $sub += " - Cliente: $(H $Cliente)" }; if ($Tecnico) { $sub += " - Tecnico: $(H $Tecnico)" }
+    $sub = "$(HtmlEnc $HostName) - $(HtmlEnc $OsName) - $($Start.ToString('yyyy-MM-dd HH:mm:ss')) - durata $Dur s"
+    if ($Cliente) { $sub += " - Cliente: $(HtmlEnc $Cliente)" }; if ($Tecnico) { $sub += " - Tecnico: $(HtmlEnc $Tecnico)" }
     [void]$sb.Append(@"
-<!DOCTYPE html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>$TOOL - $(H $HostName)</title><style>
+<!DOCTYPE html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>$TOOL - $(HtmlEnc $HostName)</title><style>
 body{font-family:Segoe UI,Ubuntu,Helvetica,Arial,sans-serif;margin:0;background:#f4f6fa;color:#1b2740}
 .hdr{background:#0a1428;color:#e6f1ff;padding:18px 28px}.hdr h1{margin:0;font-size:20px;color:#38d6ff}.hdr small{color:#8fa3c7}
 .wrap{max-width:1100px;margin:20px auto;padding:0 16px}
@@ -1156,18 +1163,18 @@ td.mono{font-family:Consolas,Menlo,monospace;font-size:12px}tr.new td{background
 .foot{color:#8fa3c7;font-size:11px;text-align:center;margin:26px 0}@media print{.row{break-inside:avoid}body{background:#fff}}
 </style></head><body>
 <div class="hdr"><h1>$TOOL</h1><small>$sub</small></div>
-<div class="wrap"><div class="sem"><div class="dot"></div><div><div style="font-size:18px;font-weight:700">Stato generale: $Sem</div><div class="m">$(H $SemTxt)</div></div>
+<div class="wrap"><div class="sem"><div class="dot"></div><div><div style="font-size:18px;font-weight:700">Stato generale: $Sem</div><div class="m">$(HtmlEnc $SemTxt)</div></div>
 <div class="kpi"><div><b style="color:#e74c3c">$nC</b>critici</div><div><b style="color:#d4ac0d">$nW</b>avvisi</div><div><b style="color:#27ae60">$nO</b>ok</div></div></div>
 "@)
     $cats = @($script:R | ForEach-Object { $_.categoria } | Select-Object -Unique)
     foreach ($c in $cats) {
-        [void]$sb.Append("<h2>$(H $c)</h2>`n")
+        [void]$sb.Append("<h2>$(HtmlEnc $c)</h2>`n")
         foreach ($st in 'CRIT', 'WARN', 'OK', 'INFO', 'NA') {
             foreach ($r in ($script:R | Where-Object { $_.categoria -eq $c -and $_.stato -eq $st })) {
                 $col, $lab = switch ($st) { 'OK' { '#2ecc71', 'OK' } 'WARN' { '#f1c40f', 'Attenzione' } 'CRIT' { '#e74c3c', 'Critico' } 'INFO' { '#38d6ff', 'Info' } default { '#8fa3c7', 'N/D' } }
-                [void]$sb.Append("<div class='row'><div><span class='badge' style='background:$col'>$lab</span></div><div><div class='t'>$(H $r.titolo)</div><div class='m'>$(H $r.messaggio)</div>")
-                if ($r.dettagli) { [void]$sb.Append("<div class='d'>$(H $r.dettagli)</div>") }
-                if ($r.azione) { [void]$sb.Append("<div class='a'>&#9654; $(H $r.azione)</div>") }
+                [void]$sb.Append("<div class='row'><div><span class='badge' style='background:$col'>$lab</span></div><div><div class='t'>$(HtmlEnc $r.titolo)</div><div class='m'>$(HtmlEnc $r.messaggio)</div>")
+                if ($r.dettagli) { [void]$sb.Append("<div class='d'>$(HtmlEnc $r.dettagli)</div>") }
+                if ($r.azione) { [void]$sb.Append("<div class='a'>&#9654; $(HtmlEnc $r.azione)</div>") }
                 [void]$sb.Append("</div></div>`n")
             }
         }
