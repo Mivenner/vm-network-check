@@ -291,6 +291,14 @@ function Get-DefaultRoutes {
     $r
 }
 
+# "Consenti al computer di spegnere il dispositivo" (scheda Risparmio energia): classe WMI MSPower_DeviceEnable
+function Set-NicPowerSave([string]$Name, [bool]$Enable) {
+    $ad = Get-NetAdapter -Name $Name -ErrorAction Stop
+    $w = @(Get-CimInstance -Namespace root\wmi -ClassName MSPower_DeviceEnable -ErrorAction Stop | Where-Object { $_.InstanceName -like "$($ad.PnPDeviceID)*" })
+    if (-not $w.Count) { throw 'impostazione di risparmio energia non disponibile per questa scheda' }
+    $w | Set-CimInstance -Property @{ Enable = $Enable } -ErrorAction Stop
+}
+
 # ================================================================== RIPRISTINO SERVIZI =============================
 if ($Ripristina) {
     if (-not $IsAdmin) { [Console]::Error.WriteLine('Per il ripristino serve una finestra da amministratore.'); exit 3 }
@@ -304,7 +312,7 @@ if ($Ripristina) {
         if ($LASTEXITCODE -eq 0) { Say "  ripristinato $($s.nome) -> $mode" 'Green' } else { Say "  ERRORE su $($s.nome)" 'Red'; $err++ }
     }
     foreach ($a in @($bk.schede)) {
-        try { Set-NetAdapterPowerManagement -Name $a.nome -AllowComputerToTurnOffDevice $a.valore -ErrorAction Stop; Say "  ripristinata scheda $($a.nome)" 'Green' }
+        try { Set-NicPowerSave $a.nome ($a.valore -eq 'Enabled'); Say "  ripristinata scheda $($a.nome)" 'Green' }
         catch { Say "  ERRORE scheda $($a.nome): $($_.Exception.Message)" 'Red'; $err++ }
     }
     foreach ($g in @($bk.registro)) {
@@ -1081,7 +1089,7 @@ if ($OttimizzaServizi) {
     foreach ($a in @($script:PmAdapters)) {
         $an = $a.Name
         $SvcBackup.schede += [pscustomobject]@{ nome = $an; valore = 'Enabled' }
-        Add-Plan "Scheda $an`: non lasciare che Windows la spenga per risparmiare energia" 'le schede che vanno in risparmio causano cali dopo qualche minuto' ({ Set-NetAdapterPowerManagement -Name $an -AllowComputerToTurnOffDevice Disabled -ErrorAction Stop }.GetNewClosure())
+        Add-Plan "Scheda $an`: non lasciare che Windows la spenga per risparmiare energia" 'le schede che vanno in risparmio causano cali dopo qualche minuto' ({ Set-NicPowerSave $an $false }.GetNewClosure())
     }
     $doK = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization'
     $doV = Get-RegValue $doK 'DODownloadMode'
