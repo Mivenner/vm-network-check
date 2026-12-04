@@ -1019,7 +1019,7 @@ if ($Monitora -gt 0) {
 
 # ================================================================== PIANI: RIPARA / OTTIMIZZA ======================
 $Plan = New-Object System.Collections.Generic.List[object]
-function Add-Plan([string]$Desc, [string]$Why, [scriptblock]$Do) { $Plan.Add([pscustomobject]@{ desc = $Desc; why = $Why; do = $Do }) }
+function Add-Plan([string]$Desc, [string]$Why, [scriptblock]$Do, $Arg = $null) { $Plan.Add([pscustomobject]@{ desc = $Desc; why = $Why; do = $Do; arg = $Arg }) }
 $BackupDir = Join-Path $Out "backup_$Stamp"
 
 if ($Ripara) {
@@ -1027,11 +1027,12 @@ if ($Ripara) {
     Add-Plan 'Svuotare la cache ARP' 'elimina associazioni IP-MAC vecchie o falsificate' { & netsh interface ip delete arpcache | Out-Null }
     if ($script:Fix.HostsLines.Count) {
         $lines = $script:Fix.HostsLines
-        Add-Plan "Rimuovere $($lines.Count) righe di dirottamento dal file hosts" 'siti noti deviati verso indirizzi falsi' ({
+        Add-Plan "Rimuovere $($lines.Count) righe di dirottamento dal file hosts" 'siti noti deviati verso indirizzi falsi' {
+            param($lines)
             $hp = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
             $keep = Get-Content -LiteralPath $hp | Where-Object { $lines -notcontains $_ }
             [IO.File]::WriteAllLines($hp, [string[]]$keep, (New-Object System.Text.ASCIIEncoding))
-        }.GetNewClosure())
+        } $lines
     }
     if ($script:Fix.DbPath) { Add-Plan 'Ripristinare il percorso standard del file hosts' 'DataBasePath dirottato' { Set-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -Name DataBasePath -Value '%SystemRoot%\System32\drivers\etc' -Type ExpandString } }
     if ($script:Fix.ProxyHost) {
@@ -1047,10 +1048,11 @@ if ($Ripara) {
         if ($g -eq 'globale') { Add-Plan 'Rimuovere il DNS globale impostato a mano' 'DNS sconosciuto' { Remove-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -Name NameServer -ErrorAction SilentlyContinue } }
         else {
             $guid = $g
-            Add-Plan "Riportare il DNS automatico (DHCP) sulla scheda $guid" 'DNS sconosciuto impostato a mano' ({
+            Add-Plan "Riportare il DNS automatico (DHCP) sulla scheda $guid" 'DNS sconosciuto impostato a mano' {
+                param($guid)
                 $ad = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceGuid -eq $guid }
                 if ($ad) { Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ResetServerAddresses } else { Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$guid" -Name NameServer -Value '' }
-            }.GetNewClosure())
+            } $guid
         }
     }
     if ($script:Fix.Winsock -or $ResetStack) {
@@ -1084,18 +1086,20 @@ if ($OttimizzaServizi) {
         $delayed = ((Get-RegValue "HKLM:\SYSTEM\CurrentControlSet\Services\$($o.n)" 'DelayedAutostart') -eq 1)
         $SvcBackup.servizi += [pscustomobject]@{ nome = $o.n; avvio = [string]$s.StartMode; ritardato = $delayed }
         $name = $o.n; $mode = if ($o.t -eq 'Disabled') { 'disabled' } else { 'demand' }
-        Add-Plan "Servizio $($o.n): $($s.StartMode) -> $($o.t)" $o.m ({ & sc.exe config $name start= $mode | Out-Null; if ($LASTEXITCODE -ne 0) { throw "sc.exe ha restituito $LASTEXITCODE" }; if ($mode -eq 'disabled') { Stop-Service -Name $name -Force -ErrorAction SilentlyContinue } }.GetNewClosure())
+        Add-Plan "Servizio $($o.n): $($s.StartMode) -> $($o.t)" $o.m { param($x) & sc.exe config $x[0] start= $x[1] | Out-Null; if ($LASTEXITCODE -ne 0) { throw "sc.exe ha restituito $LASTEXITCODE" }; if ($x[1] -eq 'disabled') { Stop-Service -Name $x[0] -Force -ErrorAction SilentlyContinue } } @($name, $mode)
     }
     foreach ($a in @($script:PmAdapters)) {
         $an = $a.Name
+        $pnp = (Get-NetAdapter -Name $an -ErrorAction SilentlyContinue).PnPDeviceID
+        if (-not $pnp -or -not @(Get-CimInstance -Namespace root\wmi -ClassName MSPower_DeviceEnable -ErrorAction SilentlyContinue | Where-Object { $_.InstanceName -like "$pnp*" }).Count) { continue }
         $SvcBackup.schede += [pscustomobject]@{ nome = $an; valore = 'Enabled' }
-        Add-Plan "Scheda $an`: non lasciare che Windows la spenga per risparmiare energia" 'le schede che vanno in risparmio causano cali dopo qualche minuto' ({ Set-NicPowerSave $an $false }.GetNewClosure())
+        Add-Plan "Scheda $an`: non lasciare che Windows la spenga per risparmiare energia" 'le schede che vanno in risparmio causano cali dopo qualche minuto' { param($n) Set-NicPowerSave $n $false } $an
     }
     $doK = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization'
     $doV = Get-RegValue $doK 'DODownloadMode'
     if ($null -eq $doV -or $doV -ge 2) {
         $SvcBackup.registro += [pscustomobject]@{ chiave = $doK; nome = 'DODownloadMode'; valore = $doV }
-        Add-Plan 'Ottimizzazione recapito: solo dalla rete locale, niente invio di aggiornamenti ad altri PC su Internet' 'evita che Windows Update usi la banda in upload' ({ if (-not (Test-Path -LiteralPath $doK)) { New-Item -Path $doK -Force | Out-Null }; Set-ItemProperty -LiteralPath $doK -Name DODownloadMode -Value 1 -Type DWord }.GetNewClosure())
+        Add-Plan 'Ottimizzazione recapito: solo dalla rete locale, niente invio di aggiornamenti ad altri PC su Internet' 'evita che Windows Update usi la banda in upload' { param($k) if (-not (Test-Path -LiteralPath $k)) { New-Item -Path $k -Force | Out-Null }; Set-ItemProperty -LiteralPath $k -Name DODownloadMode -Value 1 -Type DWord } $doK
     }
 }
 
@@ -1120,7 +1124,7 @@ if ($Ripara -or $OttimizzaServizi) {
         }
         $done = @(); $fail = @()
         foreach ($p in $Plan) {
-            try { & $p.do; $done += $p.desc; Say "  fatto: $($p.desc)" 'Green' }
+            try { & $p.do $p.arg; $done += $p.desc; Say "  fatto: $($p.desc)" 'Green' }
             catch { $fail += "$($p.desc): $($_.Exception.Message)"; Say "  ERRORE: $($p.desc): $($_.Exception.Message)" 'Red' }
         }
         $det = "Backup: $BackupDir"; if ($bkFile) { $det += "`nRipristino servizi: .\vm-netcheck-win.ps1 -Ripristina `"$bkFile`"" }
