@@ -14,12 +14,15 @@
 
   Non modifica nulla senza -Applica: -Ripara e -OttimizzaServizi mostrano prima il piano.
 
+  (c) 2026 vm technology. Licenza MIT: vedi il file LICENSE nella radice del repository.
+
 .EXAMPLE
   .\vm-netcheck-win.ps1
   .\vm-netcheck-win.ps1 -Monitora 15
   .\vm-netcheck-win.ps1 -Ripara                 (solo piano)
   .\vm-netcheck-win.ps1 -Ripara -Applica        (esegue, con backup)
   .\vm-netcheck-win.ps1 -OttimizzaServizi -Applica
+  .\vm-netcheck-win.ps1 -OttimizzaServizi -ProfiloGaming -ProfiloRemoto
   .\vm-netcheck-win.ps1 -Ripristina .\netcheck\backup_servizi_20260101-101010.json
 #>
 [CmdletBinding()]
@@ -34,6 +37,8 @@ param(
     [switch]$Ripara,
     [switch]$ResetStack,
     [switch]$OttimizzaServizi,
+    [switch]$ProfiloGaming,
+    [switch]$ProfiloRemoto,
     [switch]$Applica,
     [string]$Ripristina = '',
     [string]$Cliente = '',
@@ -44,7 +49,7 @@ param(
     [switch]$Versione
 )
 
-$VERSION = '1.0.0'
+$VERSION = '1.1.1'
 $TOOL = 'VM Network Check per Windows'
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
@@ -291,6 +296,33 @@ function Get-DefaultRoutes {
     $r
 }
 
+function Get-NetworkSnapshot {
+    $items = @(); $static = $false; $reasons = @()
+    foreach ($c in @(Get-NetIPConfiguration -ErrorAction SilentlyContinue | Where-Object { $_.NetAdapter.Status -eq 'Up' })) {
+        $iface = Get-NetIPInterface -InterfaceIndex $c.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+        $ips = @($c.IPv4Address | ForEach-Object { [ordered]@{ indirizzo = $_.IPAddress; prefisso = $_.PrefixLength; origine = [string]$_.PrefixOrigin; suffisso = [string]$_.SuffixOrigin } })
+        foreach ($ip in $ips) { if ($ip.origine -eq 'Manual') { $static = $true; $reasons += "$($c.InterfaceAlias): IP manuale $($ip.indirizzo)/$($ip.prefisso)" } }
+        if ($iface -and [string]$iface.Dhcp -eq 'Disabled') { $static = $true; $reasons += "$($c.InterfaceAlias): DHCP disattivato" }
+        $items += [ordered]@{
+            scheda = $c.InterfaceAlias; descrizione = $c.NetAdapter.InterfaceDescription; mac = $c.NetAdapter.MacAddress
+            dhcp = if ($iface) { [string]$iface.Dhcp } else { 'N/D' }; ip = $ips
+            gateway = @($c.IPv4DefaultGateway | ForEach-Object { $_.NextHop })
+            dns = @($c.DNSServer | Where-Object { $_.AddressFamily -eq 2 } | ForEach-Object { $_.ServerAddresses })
+        }
+    }
+    $manualDns = @()
+    Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces' -ErrorAction SilentlyContinue | ForEach-Object {
+        $ns = [string](Get-RegValue $_.PSPath 'NameServer'); if ($ns) { $manualDns += "$($_.PSChildName)=$ns" }
+    }
+    $gns = [string](Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' 'NameServer')
+    if ($gns) { $manualDns += "globale=$gns" }
+    if ($manualDns.Count) { $static = $true; $reasons += "DNS manuali: $($manualDns -join ', ')" }
+    [ordered]@{ creato = (Get-Date).ToString('s'); computer = $HostName; configurazione_statica = $static; motivi = $reasons; dns_manuali = $manualDns; schede = $items }
+}
+function Test-BackupFile([string]$Path, [int]$MinBytes = 1) {
+    return (Test-Path -LiteralPath $Path -PathType Leaf) -and ((Get-Item -LiteralPath $Path).Length -ge $MinBytes)
+}
+
 # "Consenti al computer di spegnere il dispositivo" (scheda Risparmio energia): classe WMI MSPower_DeviceEnable
 function Set-NicPowerSave([string]$Name, [bool]$Enable) {
     $ad = Get-NetAdapter -Name $Name -ErrorAction Stop
@@ -312,7 +344,16 @@ if ($Ripristina) {
         if ($LASTEXITCODE -eq 0) { Say "  ripristinato $($s.nome) -> $mode" 'Green' } else { Say "  ERRORE su $($s.nome)" 'Red'; $err++ }
     }
     foreach ($a in @($bk.schede)) {
-        try { Set-NicPowerSave $a.nome ($a.valore -eq 'Enabled'); Say "  ripristinata scheda $($a.nome)" 'Green' }
+        try {
+            Set-NicPowerSave $a.nome ($a.valore -eq 'Enabled')
+            if ($a.PSObject.Properties['risveglio']) {
+                $pmArgs = @{ Name = $a.nome; ErrorAction = 'Stop' }
+                foreach ($prop in 'WakeOnMagicPacket', 'WakeOnPattern', 'DeviceSleepOnDisconnect') {
+                    if ($a.risveglio.PSObject.Properties[$prop] -and [string]$a.risveglio.$prop -in 'Enabled', 'Disabled') { $pmArgs[$prop] = [string]$a.risveglio.$prop }
+                }
+                if ($pmArgs.Count -gt 2) { Set-NetAdapterPowerManagement @pmArgs }
+            }
+            Say "  ripristinata scheda $($a.nome)" 'Green' }
         catch { Say "  ERRORE scheda $($a.nome): $($_.Exception.Message)" 'Red'; $err++ }
     }
     foreach ($g in @($bk.registro)) {
@@ -815,12 +856,15 @@ Invoke-Section 'Connettivita' {
         $script:Dati.mtu = $mtu
     }
 
-    if (-not $NoIpPubblico) {
+    if ($NoIpPubblico) {
+        $script:Dati.ip_pubblico = [ordered]@{ fonte = 'ipinfo.io'; disattivato = $true }
+        Add-R $cat 'Uscita su Internet' 'INFO' 'contatto a ipinfo.io disattivato con -NoIpPubblico: IP pubblico non rilevato'
+    } else {
         try {
             $ipi = Invoke-RestMethod -Uri 'https://ipinfo.io/json' -TimeoutSec 8 -ErrorAction Stop
             $script:Dati.ip_pubblico = $ipi
-            Add-R $cat 'Uscita su Internet' 'INFO' "$($ipi.ip) - $($ipi.org) - $($ipi.city) $($ipi.country)" '' 'Se il provider indicato non e'' il vostro, il traffico esce da una VPN o da un proxy'
-        } catch { Add-R $cat 'Uscita su Internet' 'NA' 'IP pubblico non rilevato' }
+            Add-R $cat 'Uscita su Internet' 'INFO' "$($ipi.ip) - $($ipi.org) - $($ipi.city) $($ipi.country) (fonte: ipinfo.io)" '' 'Per non contattare ipinfo.io usare -NoIpPubblico. Se il provider indicato non e'' il vostro, il traffico esce da una VPN o da un proxy'
+        } catch { Add-R $cat 'Uscita su Internet' 'NA' 'IP pubblico non rilevato tramite ipinfo.io' '' 'Per saltare questa chiamata usare -NoIpPubblico' }
     }
 }
 
@@ -1056,8 +1100,14 @@ if ($Ripara) {
         }
     }
     if ($script:Fix.Winsock -or $ResetStack) {
-        Add-Plan 'Reset di Winsock (netsh winsock reset) - serve il riavvio' 'rimuove LSP di terzi; antivirus/VPN potrebbero doversi reinstallare' { & netsh winsock reset | Out-Null }
-        Add-Plan 'Reset dello stack TCP/IP (netsh int ip reset) - serve il riavvio' 'riporta TCP/IP alla configurazione di fabbrica (gli IP statici vanno reinseriti)' { & netsh int ip reset | Out-Null }
+        Add-Plan 'Reset di Winsock (netsh winsock reset) - serve il riavvio' 'rimuove LSP di terzi; antivirus/VPN potrebbero doversi reinstallare' { & netsh winsock reset | Out-Null; if ($LASTEXITCODE -ne 0) { throw "netsh winsock reset ha restituito $LASTEXITCODE" } }
+        $snap = Get-NetworkSnapshot
+        $script:NetworkSnapshot = $snap
+        if ($snap.configurazione_statica) {
+            $script:ResetTcpExcluded = ($snap.motivi -join '; ')
+        } else {
+            Add-Plan 'Reset dello stack TCP/IP (netsh int ip reset) - serve il riavvio' 'solo perche'' nessuna configurazione statica rilevata; fotografia di rete salvata e verificata nel backup prima di applicare' { & netsh int ip reset | Out-Null; if ($LASTEXITCODE -ne 0) { throw "netsh int ip reset ha restituito $LASTEXITCODE" } }
+        }
     }
     Add-Plan 'Registrare di nuovo il nome nel DNS (ipconfig /registerdns)' 'utile nelle reti aziendali' { & ipconfig /registerdns | Out-Null }
 }
@@ -1080,6 +1130,8 @@ if ($OttimizzaServizi) {
     )
     $byName = @{}; foreach ($s in @($script:Svc)) { $byName[$s.Name] = $s }
     foreach ($o in $opt) {
+        if ($ProfiloGaming -and $o.n -like 'Xb*') { continue }
+        if ($ProfiloRemoto -and $o.n -in 'RemoteRegistry', 'SSDPSrv') { continue }
         $s = $byName[$o.n]
         if (-not $s) { continue }
         if ($rank[[string]$s.StartMode] -le $rank[$o.t]) { continue }
@@ -1092,7 +1144,10 @@ if ($OttimizzaServizi) {
         $an = $a.Name
         $pnp = (Get-NetAdapter -Name $an -ErrorAction SilentlyContinue).PnPDeviceID
         if (-not $pnp -or -not @(Get-CimInstance -Namespace root\wmi -ClassName MSPower_DeviceEnable -ErrorAction SilentlyContinue | Where-Object { $_.InstanceName -like "$pnp*" }).Count) { continue }
-        $SvcBackup.schede += [pscustomobject]@{ nome = $an; valore = 'Enabled' }
+        $wake = [ordered]@{}
+        $pmObj = Get-NetAdapterPowerManagement -Name $an -ErrorAction SilentlyContinue
+        if ($pmObj) { foreach ($prop in 'WakeOnMagicPacket', 'WakeOnPattern', 'DeviceSleepOnDisconnect') { if ($pmObj.PSObject.Properties[$prop]) { $wake[$prop] = [string]$pmObj.$prop } } }
+        $SvcBackup.schede += [pscustomobject]@{ nome = $an; valore = 'Enabled'; risveglio = $wake }
         Add-Plan "Scheda $an`: non lasciare che Windows la spenga per risparmiare energia" 'le schede che vanno in risparmio causano cali dopo qualche minuto' { param($n) Set-NicPowerSave $n $false } $an
     }
     $doK = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization'
@@ -1105,30 +1160,66 @@ if ($OttimizzaServizi) {
 
 if ($Ripara -or $OttimizzaServizi) {
     $cat = 'Azioni'
+    if ($ProfiloGaming -or $ProfiloRemoto) { Add-R $cat 'Profilo dichiarato' 'INFO' (@(if ($ProfiloGaming) { 'gaming: servizi Xbox esclusi' }; if ($ProfiloRemoto) { 'remoto: Registro remoto e UPnP esclusi' }) -join '; ') }
+    if ($script:ResetTcpExcluded) { Add-R $cat 'Reset TCP/IP escluso' 'WARN' "configurazione statica rilevata ($script:ResetTcpExcluded): il reset TCP/IP non e' nel piano guidato" '' 'Usare VM ClearCheck Tecnico con fotografia, riapplicazione e verifica dopo riavvio, oppure reinserire a mano IP/gateway/DNS' }
     if (-not $Plan.Count) { Add-R $cat 'Piano' 'OK' 'niente da cambiare' }
     elseif (-not $Applica) {
         Add-R $cat 'Piano (nessuna modifica fatta)' 'INFO' "$($Plan.Count) azioni proposte" (($Plan | ForEach-Object { "- $($_.desc)  [$($_.why)]" }) -join "`n") 'Per eseguirle ripetere il comando con -Applica (in PowerShell da amministratore)'
     } else {
-        $null = New-Item -ItemType Directory -Path $BackupDir -Force
-        if ($Ripara) {
-            Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\drivers\etc\hosts') -Destination $BackupDir -ErrorAction SilentlyContinue
-            & reg.exe export 'HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings' (Join-Path $BackupDir 'internet_settings_utente.reg') /y | Out-Null
-            & reg.exe export 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections' (Join-Path $BackupDir 'winhttp.reg') /y | Out-Null
-            & reg.exe export 'HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' (Join-Path $BackupDir 'tcpip.reg') /y | Out-Null
-            & reg.exe export 'HKLM\SYSTEM\CurrentControlSet\Services\WinSock2\Parameters' (Join-Path $BackupDir 'winsock.reg') /y | Out-Null
+        $backupErrors = @()
+        try { $null = New-Item -ItemType Directory -Path $BackupDir -Force -ErrorAction Stop } catch { $backupErrors += "cartella backup: $($_.Exception.Message)" }
+        if (-not $backupErrors.Count) {
+            try {
+                $snap = if ($script:NetworkSnapshot) { $script:NetworkSnapshot } else { Get-NetworkSnapshot }
+                $snapFile = Join-Path $BackupDir 'configurazione_rete.json'
+                [IO.File]::WriteAllText($snapFile, ($snap | ConvertTo-Json -Depth 8), $Utf8)
+                $null = Get-Content -LiteralPath $snapFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                if (-not (Test-BackupFile $snapFile 20)) { throw 'fotografia di rete vuota o non leggibile' }
+            } catch { $backupErrors += "fotografia di rete: $($_.Exception.Message)" }
+        }
+        if ($Ripara -and -not $backupErrors.Count) {
+            $hostsSrc = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+            if (Test-Path -LiteralPath $hostsSrc) {
+                try {
+                    Copy-Item -LiteralPath $hostsSrc -Destination $BackupDir -ErrorAction Stop
+                    $hostsDst = Join-Path $BackupDir 'hosts'
+                    if (-not (Test-BackupFile $hostsDst) -or (Get-FileHash -LiteralPath $hostsSrc).Hash -ne (Get-FileHash -LiteralPath $hostsDst).Hash) { throw 'hash del backup hosts non coincide' }
+                } catch { $backupErrors += "hosts: $($_.Exception.Message)" }
+            } else { [IO.File]::WriteAllText((Join-Path $BackupDir 'hosts.assente.txt'), 'File hosts assente prima della riparazione.', $Utf8) }
+            $regExports = @(
+                @{ key = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings'; file = 'internet_settings_utente.reg' },
+                @{ key = 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections'; file = 'winhttp.reg' },
+                @{ key = 'HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters'; file = 'tcpip.reg' },
+                @{ key = 'HKLM\SYSTEM\CurrentControlSet\Services\WinSock2\Parameters'; file = 'winsock.reg' }
+            )
+            foreach ($rx in $regExports) {
+                $dst = Join-Path $BackupDir $rx.file
+                if (-not (Test-Path -LiteralPath ('Registry::' + $rx.key))) { [IO.File]::WriteAllText(($dst + '.assente.txt'), "Chiave assente: $($rx.key)", $Utf8); continue }
+                & reg.exe export $rx.key $dst /y | Out-Null
+                if ($LASTEXITCODE -ne 0 -or -not (Test-BackupFile $dst 20)) { $backupErrors += "export registro $($rx.file) non verificato" }
+            }
         }
         $bkFile = ''
-        if ($OttimizzaServizi) {
-            $bkFile = Join-Path $Out "backup_servizi_$Stamp.json"
-            [IO.File]::WriteAllText($bkFile, ($SvcBackup | ConvertTo-Json -Depth 5), $Utf8)
+        if ($OttimizzaServizi -and -not $backupErrors.Count) {
+            try {
+                $bkFile = Join-Path $Out "backup_servizi_$Stamp.json"
+                [IO.File]::WriteAllText($bkFile, ($SvcBackup | ConvertTo-Json -Depth 6), $Utf8)
+                $parsed = Get-Content -LiteralPath $bkFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                if (@($parsed.servizi).Count -ne @($SvcBackup.servizi).Count -or @($parsed.schede).Count -ne @($SvcBackup.schede).Count) { throw 'conteggi del backup servizi non coincidono' }
+            } catch { $backupErrors += "backup servizi: $($_.Exception.Message)" }
+        }
+        if ($backupErrors.Count) {
+            Add-R $cat 'Backup non verificato' 'CRIT' 'nessuna azione eseguita: il backup pre-riparazione non e'' completo o non e'' leggibile' ($backupErrors -join "`n") 'Liberare spazio o scegliere un''altra cartella con -Out, poi ripetere'
+            $Plan.Clear()
         }
         $done = @(); $fail = @()
         foreach ($p in $Plan) {
             try { & $p.do $p.arg; $done += $p.desc; Say "  fatto: $($p.desc)" 'Green' }
             catch { $fail += "$($p.desc): $($_.Exception.Message)"; Say "  ERRORE: $($p.desc): $($_.Exception.Message)" 'Red' }
         }
-        $det = "Backup: $BackupDir"; if ($bkFile) { $det += "`nRipristino servizi: .\vm-netcheck-win.ps1 -Ripristina `"$bkFile`"" }
-        if ($fail.Count) { Add-R $cat 'Azioni eseguite' 'WARN' "$($done.Count) riuscite, $($fail.Count) fallite" (($fail + @('') + $det) -join "`n") }
+        $det = "Backup verificato: $BackupDir"; if ($bkFile) { $det += "`nRipristino servizi: .\vm-netcheck-win.ps1 -Ripristina `"$bkFile`"" }
+        if ($backupErrors.Count) { }
+        elseif ($fail.Count) { Add-R $cat 'Azioni eseguite' 'WARN' "$($done.Count) riuscite, $($fail.Count) fallite" (($fail + @('') + $det) -join "`n") }
         else { Add-R $cat 'Azioni eseguite' 'OK' "$($done.Count) azioni completate" ((($done | ForEach-Object { "- $_" }) + @('') + $det) -join "`n") }
         if ($Plan | Where-Object { $_.desc -match 'riavvio' }) { Add-R $cat 'Riavvio' 'WARN' 'riavviare il PC per completare il reset di rete' }
     }

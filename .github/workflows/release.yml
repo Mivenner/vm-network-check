@@ -1,0 +1,40 @@
+name: Release VM Network Check
+
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verifica versioni e prepara asset
+        run: |
+          set -e
+          grep -q '^VERSION="1.1.1"' vm-netcheck.sh
+          grep -q "^\\$VERSION = '1.1.1'" windows/vm-netcheck-win.ps1
+          if [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ] && [ "${GITHUB_REF#refs/tags/}" != "v1.1.1" ]; then echo "tag diverso dalla versione 1.1.1"; exit 1; fi
+          mkdir -p dist
+          cp vm-netcheck.sh dist/
+          cp windows/vm-netcheck-win.ps1 windows/vm-netcheck-win.cmd dist/
+          cp LICENSE RELEASE-NOTES.md dist/
+          cd dist && sha256sum vm-netcheck.sh vm-netcheck-win.ps1 vm-netcheck-win.cmd > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt
+      - name: Pubblica release versionata
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: VM Network Check 1.1.1
+          body_path: RELEASE-NOTES.md
+          make_latest: true
+          files: |
+            dist/vm-netcheck.sh
+            dist/vm-netcheck-win.ps1
+            dist/vm-netcheck-win.cmd
+            dist/SHA256SUMS.txt
+            dist/LICENSE
+            dist/RELEASE-NOTES.md

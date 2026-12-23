@@ -3,6 +3,8 @@ name: Test Windows
 on:
   push:
     paths: [ 'windows/**', '.github/workflows/windows.yml' ]
+  pull_request:
+    paths: [ 'windows/**', '.github/workflows/windows.yml' ]
   workflow_dispatch:
 
 jobs:
@@ -54,7 +56,11 @@ jobs:
           if ($LASTEXITCODE -gt 2) { exit 1 }
           $j = $t | ConvertFrom-Json
           if (@($j.dati.siti).Count -ne 2) { Write-Host 'attesi 2 siti'; exit 1 }
-          & .\windows\vm-netcheck-win.ps1 -Versione
+          $ver = & .\windows\vm-netcheck-win.ps1 -Versione; if ($ver -ne '1.1.1') { Write-Host "versione errata: $ver"; exit 1 }
+          $plan = & .\windows\vm-netcheck-win.ps1 -Json -NoTraccia -NoIpPubblico -OttimizzaServizi -ProfiloGaming -ProfiloRemoto -Siti www.github.com | ConvertFrom-Json
+          $planTxt = ($plan.risultati | ForEach-Object { "$($_.titolo) $($_.messaggio) $($_.dettagli)" }) -join "`n"
+          if ($planTxt -match 'XblAuthManager|RemoteRegistry') { Write-Host 'profilo gaming/remoto non rispettato'; exit 1 }
+          if ($planTxt -notmatch 'ipinfo.io disattivato') { Write-Host 'opt-out ipinfo non dichiarato'; exit 1 }
           & .\windows\vm-netcheck-win.ps1 -Applica 2>$null; if ($LASTEXITCODE -ne 3) { Write-Host 'atteso codice 3'; exit 1 }
           exit 0
       - name: Monitoraggio breve
@@ -89,7 +95,11 @@ jobs:
           } else { Write-Host 'nessun servizio da ottimizzare su questo runner' }
           & .\windows\vm-netcheck-win.ps1 -Ripara -Applica -NoTraccia -NoIpPubblico -Siti www.github.com -Out $o
           if ($LASTEXITCODE -gt 2) { exit 1 }
-          if (-not (Get-ChildItem "$o\backup_*" -Directory)) { Write-Host 'manca la cartella di backup'; exit 1 }
+          $bkDir = Get-ChildItem "$o\backup_*" -Directory | Select-Object -First 1
+          if (-not $bkDir) { Write-Host 'manca la cartella di backup'; exit 1 }
+          $snap = Join-Path $bkDir.FullName 'configurazione_rete.json'
+          if (-not (Test-Path $snap)) { Write-Host 'manca fotografia di rete nel backup'; exit 1 }
+          $null = Get-Content $snap -Raw | ConvertFrom-Json
           exit 0
       - uses: actions/upload-artifact@v4
         if: always()
