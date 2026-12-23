@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # VM Network Check - inventario dei dispositivi in rete, porte aperte e differenze rispetto alla scansione precedente.
-# (c) vm technology. Da usare solo su reti proprie o per cui si ha l'autorizzazione.
+# (c) 2026 vm technology. Licenza MIT: vedi il file LICENSE. Da usare solo su reti proprie o per cui si ha l'autorizzazione.
 # Usa nmap se presente (consigliato), altrimenti ping e bash. Richiede bash >= 4.
 # Uso: sudo ./vm-netcheck.sh [opzioni]   (vedi --help). Uscita: 0 nessuna novita', 1 novita' da guardare, 3 errore.
 
-VERSION="1.0.0"; TOOL="VM Network Check"; PREFIX="netcheck"
+VERSION="1.1.1"; TOOL="VM Network Check"; PREFIX="netcheck"
 OUT_DIR=""; CLIENTE=""; TECNICO="${SUDO_USER:-${USER:-}}"; QUIET=0; JSON_ONLY=0; NO_COLOR=0
 SERVE=0; SERVE_PORT=8080; SERVE_BIND="127.0.0.1"
 NETS=(); NO_PORTS=0; NAMES_FILE=""; NO_NMAP=0; MAX_HOSTS=4096
@@ -63,6 +63,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 [ -z "$OUT_DIR" ] && OUT_DIR="./netcheck"
+case "$SERVE_PORT" in ''|*[!0-9]*) echo "Porta --serve non valida: $SERVE_PORT" >&2; exit 3;; esac
+[ "$SERVE_PORT" -ge 1 ] && [ "$SERVE_PORT" -le 65535 ] || { echo "Porta --serve fuori intervallo: $SERVE_PORT" >&2; exit 3; }
 # --- parte comune vm technology (uguale in tutti gli strumenti Linux) -----------------------------
 if [ -z "${BASH_VERSINFO:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then echo "Serve bash 4 o successivo." >&2; exit 3; fi
 export LC_ALL=C LANG=C
@@ -74,12 +76,12 @@ else C_OK=""; C_WARN=""; C_CRIT=""; C_INFO=""; C_NA=""; C_B=""; C_0=""; fi
 say() { [ "$QUIET" -eq 1 ] || printf '%s\n' "$*"; return 0; }
 
 R_CAT=(); R_TIT=(); R_ST=(); R_MSG=(); R_DET=(); R_ACT=()
-N_OK=0; N_WARN=0; N_CRIT=0; LAST_CAT=""
+N_OK=0; N_WARN=0; N_CRIT=0; N_NA=0; LAST_CAT=""
 # add CATEGORIA TITOLO STATO MESSAGGIO [DETTAGLI] [AZIONE]   STATO = OK|WARN|CRIT|INFO|NA
 add() {
     local cat="$1" tit="$2" st="$3" msg="$4" det="${5:-}" act="${6:-}"
     R_CAT+=("$cat"); R_TIT+=("$tit"); R_ST+=("$st"); R_MSG+=("$msg"); R_DET+=("$det"); R_ACT+=("$act")
-    case "$st" in OK) N_OK=$((N_OK+1));; WARN) N_WARN=$((N_WARN+1));; CRIT) N_CRIT=$((N_CRIT+1));; esac
+    case "$st" in OK) N_OK=$((N_OK+1));; WARN) N_WARN=$((N_WARN+1));; CRIT) N_CRIT=$((N_CRIT+1));; NA) N_NA=$((N_NA+1));; esac
     [ "$QUIET" -eq 1 ] && return 0
     if [ "$cat" != "$LAST_CAT" ]; then printf '\n%s== %s ==%s\n' "$C_B" "$cat" "$C_0"; LAST_CAT="$cat"; fi
     local col lab
@@ -170,7 +172,7 @@ EOF
 # finish: calcola il semaforo, scrive i report, pubblica via web se richiesto ed esce
 finish() {
     DUR=$(( $(date +%s) - START_TS ))
-    SEM="VERDE"; [ "$N_WARN" -gt 0 ] && SEM="GIALLO"; [ "$N_CRIT" -gt 0 ] && SEM="ROSSO"
+    SEM="VERDE"; { [ "$N_WARN" -gt 0 ] || [ "$N_NA" -gt 0 ] || [ "${EXIT_MIN:-0}" -ge 1 ]; } && SEM="GIALLO"; [ "$N_CRIT" -gt 0 ] && SEM="ROSSO"
     case "$SEM" in VERDE) SEM_TXT="$TXT_VERDE";; GIALLO) SEM_TXT="$TXT_GIALLO";; *) SEM_TXT="$TXT_ROSSO";; esac
     local code=0 sc; [ "$SEM" = "GIALLO" ] && code=1; [ "$SEM" = "ROSSO" ] && code=2
     [ "${EXIT_MIN:-0}" -gt "$code" ] && code="$EXIT_MIN"
@@ -189,7 +191,8 @@ finish() {
         if [ -z "$py" ]; then echo "Per --serve serve python3 (non trovato). Il report resta in $OUT_DIR." >&2; exit "$code"; fi
         echo; echo "Report disponibile su http://${SERVE_BIND}:${SERVE_PORT}/  (Ctrl+C per terminare)"
         [ "$SERVE_BIND" != "127.0.0.1" ] && echo "ATTENZIONE: il report e' visibile a chiunque raggiunga questo indirizzo."
-        cd "$OUT_DIR" && exec "$py" -m http.server "$SERVE_PORT" --bind "$SERVE_BIND"
+        local serve_dir; serve_dir="$(mktemp -d 2>/dev/null || echo "$OUT_DIR/.serve-$$")"; mkdir -p "$serve_dir" && cp -f "$base.html" "$serve_dir/index.html" || { echo "Impossibile preparare il report da pubblicare." >&2; exit "$code"; }
+        cd "$serve_dir" && exec "$py" -m http.server "$SERVE_PORT" --bind "$SERVE_BIND"
     fi
     exit "$code"
 }
@@ -249,7 +252,7 @@ if [ -n "$NAMES_FILE" ]; then
 fi
 
 # --- ricerca dei dispositivi accesi ------------------------------------------------------------
-METHOD=""
+METHOD=""; SCAN_COMPLETE=1; SCAN_ERROR=""
 tcp_alive() { # vivo se una porta risponde oppure rifiuta la connessione
     local ip="$1" p err rc
     for p in 80 443 22 445; do
@@ -262,7 +265,8 @@ say "Rete: $NET_LABEL ($(wc -l < "$TMP/targets") indirizzi)"
 if [ "$USE_NMAP" -eq 1 ]; then
     METHOD="nmap"
     say "Ricerca dei dispositivi con nmap..."
-    nmap -sn -n -T4 -iL "$TMP/targets" -oN "$TMP/disc" >/dev/null 2>&1
+    touch "$TMP/disc"; nmap -sn -n -T4 -iL "$TMP/targets" -oN "$TMP/disc" >/dev/null 2>&1; nmap_rc=$?
+    if [ "$nmap_rc" -ne 0 ] || [ ! -s "$TMP/disc" ] || ! grep -q '^Nmap done' "$TMP/disc"; then SCAN_COMPLETE=0; SCAN_ERROR="nmap scoperta fallito (codice $nmap_rc)"; EXIT_MIN=1; fi
     awk '/^Nmap scan report for /{ip=$NF; gsub(/[()]/,"",ip); print "H\t" ip}
          /^MAC Address: /{mac=$3; v=$0; sub(/^MAC Address: [^ ]+ ?/,"",v); gsub(/^\(|\)$/,"",v); print "M\t" ip "\t" mac "\t" v}' "$TMP/disc" > "$TMP/disc.tsv"
     while IFS=$'\t' read -r k ip mac v; do
@@ -289,7 +293,8 @@ fi
 if [ -r /proc/net/arp ]; then
     while read -r ip _ flags mac _; do
         [ "$flags" = "0x0" ] && continue; [ "$mac" = "00:00:00:00:00:00" ] && continue
-        if grep -qxF "$ip" "$TMP/targets"; then [ -z "${D_MAC[$ip]:-}" ] && D_MAC[$ip]="$mac"; fi
+        # ARP residua non prova che il dispositivo sia acceso: arricchisce solo chi ha gia' risposto.
+        if [ -n "${D_MAC[$ip]+x}" ] && [ -z "${D_MAC[$ip]}" ]; then D_MAC[$ip]="$mac"; fi
     done < <(tail -n +2 /proc/net/arp)
 fi
 if have ip; then
@@ -333,7 +338,8 @@ if [ "$NO_PORTS" -eq 0 ] && [ "$N_DEV" -gt 0 ]; then
     printf '%s\n' "${!D_MAC[@]}" > "$TMP/alive"
     say "Scansione delle porte su $N_DEV dispositivi..."
     if [ "$USE_NMAP" -eq 1 ]; then
-        nmap -n -Pn -T4 --open -p "$PORTS" -iL "$TMP/alive" -oG "$TMP/ports" >/dev/null 2>&1
+        touch "$TMP/ports"; nmap -n -Pn -T4 --open -p "$PORTS" -iL "$TMP/alive" -oG "$TMP/ports" >/dev/null 2>&1; nmap_rc=$?
+        if [ "$nmap_rc" -ne 0 ] || [ ! -s "$TMP/ports" ]; then SCAN_COMPLETE=0; [ -z "$SCAN_ERROR" ] && SCAN_ERROR="nmap porte fallito (codice $nmap_rc)"; EXIT_MIN=1; fi
         while IFS=$'\t' read -r ip pl; do D_PORTS[$ip]="$pl"; done < <(awk -F'\t' '/Ports: /{split($1,h," "); ip=h[2]; out="";
             for(i=2;i<=NF;i++) if ($i ~ /^Ports: /) { s=$i; sub(/^Ports: /,"",s); n=split(s,a,", "); for(j=1;j<=n;j++){split(a[j],f,"/"); if(f[2]=="open") out=out (out==""?"":",") f[1]} }
             if(out!="") print ip "\t" out}' "$TMP/ports")
@@ -362,7 +368,9 @@ case "$METHOD" in
     *)    add "Scansione" "Metodo" INFO "solo prove TCP: inventario parziale" "" "Installare nmap per un inventario completo" ;;
 esac
 add "Scansione" "Dispositivi" INFO "$N_DEV dispositivi accesi su $NET_LABEL"
-if [ ! -r "$PREV" ]; then
+if [ "$SCAN_COMPLETE" -eq 0 ]; then
+    add "Novita'" "Baseline protetta" NA "Scansione incompleta: $SCAN_ERROR. Confronto non eseguito e storico precedente non sovrascritto" "" "Ripetere la scansione; finche' non riesce, la baseline resta quella precedente"
+elif [ ! -r "$PREV" ]; then
     add "Novita'" "Prima scansione" INFO "Nessuna scansione precedente per questa rete: questa diventa il riferimento"
 else
     declare -A P_IP P_PORTS P_MACBYIP SEEN
@@ -420,7 +428,7 @@ fi
 
 extra_json() {
     local n=0 tot; tot="$(wc -l < "$CUR")"
-    printf '  "rete": "%s",\n  "metodo": "%s",\n  "dispositivi": [\n' "$(json_esc "$NET_LABEL")" "$METHOD"
+    printf '  "rete": "%s",\n  "metodo": "%s",\n  "scansione_completa": %s,\n  "dispositivi": [\n' "$(json_esc "$NET_LABEL")" "$METHOD" "$([ "$SCAN_COMPLETE" -eq 1 ] && echo true || echo false)"
     while IFS=$'\037' read -r ip mac vend name ports; do
         n=$((n+1))
         printf '    {"ip": "%s", "mac": "%s", "produttore": "%s", "nome": "%s", "porte": [%s], "stato": "%s"}%s\n' "$ip" "$mac" "$(json_esc "$vend")" "$(json_esc "$name")" "$ports" "${D_FLAG[$ip]:-}" "$([ "$n" -lt "$tot" ] && echo ,)"
@@ -447,6 +455,9 @@ if [ "$QUIET" -eq 0 ]; then
 fi
 if [ "$JSON_ONLY" -eq 0 ]; then
     mkdir -p "$OUT_DIR" 2>/dev/null || { echo "Impossibile creare la cartella $OUT_DIR" >&2; exit 3; }
-    cp -f "$CUR" "$PREV" && cp -f "$CUR" "$OUT_DIR/scansione_${NET_KEY}_${STAMP}.tsv"
+    if [ "$SCAN_COMPLETE" -eq 1 ]; then
+        cp -f "$CUR" "$OUT_DIR/scansione_${NET_KEY}_${STAMP}.tsv" || { echo "Impossibile salvare lo storico in $OUT_DIR" >&2; exit 3; }
+        cp -f "$CUR" "$PREV.tmp.$$" && mv -f "$PREV.tmp.$$" "$PREV" || { rm -f "$PREV.tmp.$$"; echo "Impossibile aggiornare la baseline in $OUT_DIR" >&2; exit 3; }
+    fi
 fi
 finish
