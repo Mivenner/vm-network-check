@@ -27,20 +27,20 @@ jobs:
           python3 -m http.server 8080 --bind 127.0.0.2 >/dev/null 2>&1 &
           sleep 1
           set +e
-          sudo ./vm-netcheck.sh --no-color -n 127.0.0.0/29 -o /tmp/nc; [ $? -eq 0 ] || exit 1
+          sudo bash ./vm-netcheck.sh --no-color -n 127.0.0.0/29 -o /tmp/nc; [ $? -eq 0 ] || exit 1
           python3 -m http.server 8443 --bind 127.0.0.3 >/dev/null 2>&1 &
           sleep 1
-          sudo ./vm-netcheck.sh --no-color -n 127.0.0.0/29 -o /tmp/nc | tee /tmp/out2.txt; [ ${PIPESTATUS[0]} -eq 1 ] || { echo "atteso codice 1"; exit 1; }
+          sudo bash ./vm-netcheck.sh --no-color -n 127.0.0.0/29 -o /tmp/nc | tee /tmp/out2.txt; [ ${PIPESTATUS[0]} -eq 1 ] || { echo "atteso codice 1"; exit 1; }
           grep -q "Nuove porte aperte" /tmp/out2.txt || exit 1
           grep -q "127.0.0.3.*8443" /tmp/out2.txt || exit 1
-          sudo ./vm-netcheck.sh --json -n 127.0.0.0/29 | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['metodo']=='nmap' and d['scansione_completa'] and len(d['dispositivi'])>=3; print(len(d['dispositivi']), 'dispositivi')"
+          sudo bash ./vm-netcheck.sh --json -n 127.0.0.0/29 | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['metodo']=='nmap' and d['scansione_completa'] and len(d['dispositivi'])>=3; print(len(d['dispositivi']), 'dispositivi')"
           cp /tmp/nc/ultima_*.tsv /tmp/baseline-before.tsv
           mkdir -p /tmp/fakebin && printf '#!/bin/sh\nexit 7\n' > /tmp/fakebin/nmap && chmod +x /tmp/fakebin/nmap
-          set +e; sudo env PATH=/tmp/fakebin:$PATH ./vm-netcheck.sh --no-color -n 127.0.0.0/29 -o /tmp/nc > /tmp/fake-out.txt; code=$?; set -e
+          set +e; sudo env PATH=/tmp/fakebin:$PATH bash ./vm-netcheck.sh --no-color -n 127.0.0.0/29 -o /tmp/nc > /tmp/fake-out.txt; code=$?; set -e
           [ "$code" -eq 1 ] || { echo "atteso exit 1 con nmap fallito, ottenuto $code"; exit 1; }
           grep -q 'Baseline protetta' /tmp/fake-out.txt
           diff /tmp/baseline-before.tsv /tmp/nc/ultima_*.tsv
-          ./vm-netcheck.sh --version | grep -qx '1.1.1'
+          bash ./vm-netcheck.sh --version | grep -qx '1.1.1'
 
   distro:
     needs: lint
