@@ -17,7 +17,7 @@ jobs:
         run: |
           set -e
           grep -q '^VERSION="1.1.1"' vm-netcheck.sh
-          grep -q "^\\$VERSION = '1.1.1'" windows/vm-netcheck-win.ps1
+          grep -Fq "\$VERSION = '1.1.1'" windows/vm-netcheck-win.ps1
           if [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ] && [ "${GITHUB_REF#refs/tags/}" != "v1.1.1" ]; then echo "tag diverso dalla versione 1.1.1"; exit 1; fi
           mkdir -p dist
           cp vm-netcheck.sh dist/
