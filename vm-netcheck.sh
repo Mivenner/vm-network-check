@@ -240,7 +240,10 @@ done
 NET_LABEL="${NETS[*]}"; NET_KEY="$(printf '%s' "$NET_LABEL" | tr -c '0-9A-Za-z' '_')"
 
 declare -A D_MAC D_VEND D_NAME D_PORTS D_FLAG KNOWN
-for n in "${NETS[@]}"; do expand_cidr "$n"; done > "$TMP/targets"
+for n in "${NETS[@]}"; do expand_cidr "$n"; done | sort -u > "$TMP/targets"
+# Indirizzi dichiarati scansionati nel footer nmap ("# Nmap done ... -- N IP addresses ...").
+# Nei file -oN/-oG il footer inizia con '#': senza, l'output e' tronco anche con codice 0.
+nmap_scanned() { awk '/^# Nmap done /{for(i=1;i<=NF;i++) if($i=="--"){print $(i+1); exit}}' "$1" 2>/dev/null; }
 
 # --- dispositivi noti --------------------------------------------------------------------------
 if [ -n "$NAMES_FILE" ]; then
@@ -266,7 +269,9 @@ if [ "$USE_NMAP" -eq 1 ]; then
     METHOD="nmap"
     say "Ricerca dei dispositivi con nmap..."
     touch "$TMP/disc"; nmap -sn -n -T4 -iL "$TMP/targets" -oN "$TMP/disc" >/dev/null 2>&1; nmap_rc=$?
-    if [ "$nmap_rc" -ne 0 ] || [ ! -s "$TMP/disc" ] || ! grep -q '^Nmap done' "$TMP/disc"; then SCAN_COMPLETE=0; SCAN_ERROR="nmap scoperta fallito (codice $nmap_rc)"; EXIT_MIN=1; fi
+    disc_attesi="$(awk 'END{print NR}' "$TMP/targets")"; disc_fatti="$(nmap_scanned "$TMP/disc")"
+    if [ "$nmap_rc" -ne 0 ]; then SCAN_COMPLETE=0; SCAN_ERROR="nmap scoperta fallito (codice $nmap_rc)"; EXIT_MIN=1
+    elif [ "$disc_fatti" != "$disc_attesi" ]; then SCAN_COMPLETE=0; SCAN_ERROR="nmap scoperta incompleta (indirizzi scansionati ${disc_fatti:-non dichiarati} su $disc_attesi attesi)"; EXIT_MIN=1; fi
     awk '/^Nmap scan report for /{ip=$NF; gsub(/[()]/,"",ip); print "H\t" ip}
          /^MAC Address: /{mac=$3; v=$0; sub(/^MAC Address: [^ ]+ ?/,"",v); gsub(/^\(|\)$/,"",v); print "M\t" ip "\t" mac "\t" v}' "$TMP/disc" > "$TMP/disc.tsv"
     while IFS=$'\t' read -r k ip mac v; do
@@ -339,7 +344,9 @@ if [ "$NO_PORTS" -eq 0 ] && [ "$N_DEV" -gt 0 ]; then
     say "Scansione delle porte su $N_DEV dispositivi..."
     if [ "$USE_NMAP" -eq 1 ]; then
         touch "$TMP/ports"; nmap -n -Pn -T4 --open -p "$PORTS" -iL "$TMP/alive" -oG "$TMP/ports" >/dev/null 2>&1; nmap_rc=$?
-        if [ "$nmap_rc" -ne 0 ] || [ ! -s "$TMP/ports" ]; then SCAN_COMPLETE=0; [ -z "$SCAN_ERROR" ] && SCAN_ERROR="nmap porte fallito (codice $nmap_rc)"; EXIT_MIN=1; fi
+        porte_attesi="$(awk 'END{print NR}' "$TMP/alive")"; porte_fatti="$(nmap_scanned "$TMP/ports")"
+        if [ "$nmap_rc" -ne 0 ]; then SCAN_COMPLETE=0; [ -z "$SCAN_ERROR" ] && SCAN_ERROR="nmap porte fallito (codice $nmap_rc)"; EXIT_MIN=1
+        elif [ "$porte_fatti" != "$porte_attesi" ]; then SCAN_COMPLETE=0; [ -z "$SCAN_ERROR" ] && SCAN_ERROR="nmap porte incompleta (indirizzi scansionati ${porte_fatti:-non dichiarati} su $porte_attesi attesi)"; EXIT_MIN=1; fi
         while IFS=$'\t' read -r ip pl; do D_PORTS[$ip]="$pl"; done < <(awk -F'\t' '/Ports: /{split($1,h," "); ip=h[2]; out="";
             for(i=2;i<=NF;i++) if ($i ~ /^Ports: /) { s=$i; sub(/^Ports: /,"",s); n=split(s,a,", "); for(j=1;j<=n;j++){split(a[j],f,"/"); if(f[2]=="open") out=out (out==""?"":",") f[1]} }
             if(out!="") print ip "\t" out}' "$TMP/ports")
